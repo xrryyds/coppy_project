@@ -52,6 +52,7 @@ actor_rollout_ref:
       # all-fail continue, so rounds 2+ cost nothing on groups already revived.
       n_rounds: 1
       response_prefix: "<reasoning>\n"
+      train_rescued_with_grpo: False
       rescue_loss_weight: 0.0
       # Superseded by the FILL branch, which covers the whole trajectory.
       fill_ce_beta: 0.0

@@ -60,6 +60,8 @@ SAVE_FREQ=${SAVE_FREQ:-0}
 # candidate, so ray_trainer.py's window[j % k] hands every free slot the same token and
 # rescue/round{r}/n_winners becomes the per-token revival rate for candidate r. The 8x8
 # layout instead spends one attempt per token, which cannot separate the two.
+TOKEN_ROLL_ENABLE=${TOKEN_ROLL_ENABLE:-True}
+TRAIN_RESCUED_WITH_GRPO=${TRAIN_RESCUED_WITH_GRPO:-False}
 CANDIDATE_POOL_PATH="${CANDIDATE_POOL_PATH:-/home/xiongrengrong.xrr/SDCL_A_TOKEN/datasets/first_token_candidates_gsm8k_math_23.json}"
 SUCCESS_REWARD_THRESHOLD=1.0
 N_BASELINE_KEEP=0                    # replace all 8 slots
@@ -150,12 +152,13 @@ actor_rollout_ref.actor.kl_loss_coef=0.0 \
 actor_rollout_ref.actor.policy_loss.neg_cov_ratio=0.0 \
 actor_rollout_ref.actor.self_distillation.dw_beta=$DW_BETA \
 actor_rollout_ref.actor.self_distillation.cir_select_enable=False \
-actor_rollout_ref.actor.token_roll.enable=True \
+actor_rollout_ref.actor.token_roll.enable=$TOKEN_ROLL_ENABLE \
 actor_rollout_ref.actor.token_roll.candidate_pool_path=$CANDIDATE_POOL_PATH \
 actor_rollout_ref.actor.token_roll.success_reward_threshold=$SUCCESS_REWARD_THRESHOLD \
 actor_rollout_ref.actor.token_roll.n_baseline_keep=$N_BASELINE_KEEP \
 actor_rollout_ref.actor.token_roll.n_tokens_per_group=$N_TOKENS_PER_GROUP \
 actor_rollout_ref.actor.token_roll.n_rounds=$FILL_ROUNDS \
+actor_rollout_ref.actor.token_roll.train_rescued_with_grpo=$TRAIN_RESCUED_WITH_GRPO \
 actor_rollout_ref.actor.token_roll.rescue_loss_weight=0.0 \
 actor_rollout_ref.actor.token_roll.fill_ce_beta=0.0 \
 actor_rollout_ref.actor.token_roll.fill_ce_clip=$FILL_CE_CLIP \
@@ -184,7 +187,13 @@ trainer.first_token_probe_dump_freq=0 \
 $RESPONSE_PREFIX_ARG"
 
 echo "----------------------------------------------------------------"
-echo "GRPO + FILL on $DATA_PATH  (SDPO branch OFF via SRPO_DISABLE_SDPO=1)"
+if [ "$TOKEN_ROLL_ENABLE" = "True" ] && [ "$TRAIN_RESCUED_WITH_GRPO" = "True" ]; then
+  echo "GRPO + forced-token rescue on $DATA_PATH  (revived groups train with GRPO; SDPO/FILL loss OFF)"
+elif [ "$TOKEN_ROLL_ENABLE" = "True" ]; then
+  echo "GRPO + FILL on $DATA_PATH  (SDPO branch OFF via SRPO_DISABLE_SDPO=1)"
+else
+  echo "Matched GRPO control on $DATA_PATH  (FILL and SDPO branches OFF)"
+fi
 echo "Experiment: $EXP_NAME"
 echo "Data: $DATA_PATH   ($("$CONDA_ENV_BIN/python" -c "
 import pandas as pd,sys
@@ -193,7 +202,10 @@ for split in ('train','test'):
     print(f'{split} {len(d)} =', dict(d.data_source.value_counts()), end='  ')
 " 2>/dev/null || echo "unreadable"))"
 echo "Grid: bs=$TRAIN_BATCH_SIZE n=$ROLLOUT_N mb=$MINI_BATCH lr=$LR clip_high=$CLIP_HIGH val_n=$VAL_N"
-echo "Pool: $CANDIDATE_POOL_PATH  ($N_TOKENS_PER_GROUP slots x $FILL_ROUNDS rounds = up to $((N_TOKENS_PER_GROUP * FILL_ROUNDS)) attempts per dead group, no response prefix)"
+echo "Token rescue enabled: $TOKEN_ROLL_ENABLE  train rescued with GRPO: $TRAIN_RESCUED_WITH_GRPO"
+if [ "$TOKEN_ROLL_ENABLE" = "True" ]; then
+  echo "Pool: $CANDIDATE_POOL_PATH  ($N_TOKENS_PER_GROUP slots x $FILL_ROUNDS rounds = up to $((N_TOKENS_PER_GROUP * FILL_ROUNDS)) attempts per dead group, no response prefix)"
+fi
 if [ "$DATA_PATH" = "datasets/gsm8k_math" ]; then
   echo "Baseline to beat: GSM8K 95.43 final / 95.91 peak, MATH-500 84.95 final / 86.05 peak"
 else

@@ -189,6 +189,68 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
+def select_rescue_replacement(idxs: list[int], seed: int, step: int, group_ordinal: int) -> int:
+    """Choose a reproducible uniform replacement slot without consuming global RNG state."""
+    if not idxs:
+        raise ValueError("Cannot choose a rescue replacement from an empty group.")
+    seed_sequence = np.random.SeedSequence([int(seed), int(step), int(group_ordinal)])
+    rng = np.random.default_rng(seed_sequence)
+    return int(rng.choice(np.asarray(idxs, dtype=np.int64)))
+
+
+def validate_rescue_rollout_correction_mode(bypass_mode: bool, rescue_grpo_enabled: bool) -> None:
+    if bypass_mode and rescue_grpo_enabled:
+        raise ValueError(
+            "train_rescued_with_grpo requires recomputed old_log_probs; "
+            "algorithm.rollout_correction.bypass_mode must be False."
+        )
+
+
+def neutralize_rescue_forced_log_probs(data: DataProto) -> int:
+    """Use the recomputed old-policy probability where generation prefilled a forced token."""
+    forced_mask = data.batch.pop("rescue_forced_token_mask", None)
+    if forced_mask is None:
+        return 0
+
+    count = int(forced_mask.sum().item())
+    if count == 0 or "rollout_log_probs" not in data.batch:
+        return 0
+    if "old_log_probs" not in data.batch:
+        raise ValueError("Cannot neutralize forced-token rollout probabilities; missing old_log_probs")
+
+    data.batch["rollout_log_probs"] = torch.where(
+        forced_mask.to(torch.bool),
+        data.batch["old_log_probs"].detach(),
+        data.batch["rollout_log_probs"],
+    )
+    return count
+
+
+def mark_rescued_group_masks(
+    idxs: list[int],
+    dst: int,
+    prefix_len: int,
+    train_rescued_with_grpo: bool,
+    fill_group_mask: torch.Tensor,
+    fill_correct_mask: torch.Tensor,
+    fill_first_token_mask: torch.Tensor,
+    rescued_group_mask: torch.Tensor,
+    rescue_forced_token_mask: torch.Tensor,
+) -> None:
+    """Route a revived group exclusively through GRPO or historical FILL."""
+    for i in idxs:
+        rescued_group_mask[i] = 1.0
+    if train_rescued_with_grpo:
+        fill_group_mask[idxs] = 0.0
+        prefilled_len = min(prefix_len + 1, rescue_forced_token_mask.shape[1])
+        rescue_forced_token_mask[dst, :prefilled_len] = 1
+        return
+
+    fill_correct_mask[dst] = 1.0
+    if prefix_len < fill_first_token_mask.shape[1]:
+        fill_first_token_mask[dst, prefix_len] = 1.0
+
+
 def compute_advantage(
     data: DataProto,
     adv_estimator: AdvantageEstimator,
@@ -970,10 +1032,6 @@ class RayPPOTrainer:
             seq_scores = reward_tensor.sum(dim=-1).to(device)
             success_threshold = _sd_cfg_get("success_reward_threshold", 1.0)
             self_distillation_mask = self_distillation_mask * (seq_scores < success_threshold).to(torch.float32)
-            # Groups already handled by the all-fail rescue are off-limits.
-            rescued = batch.batch.get("rescued_group_mask", None)
-            if rescued is not None:
-                self_distillation_mask = self_distillation_mask * (1.0 - rescued.to(device, torch.float32))
             if os.environ.get("SRPO_DISABLE_SDPO", "0") != "0":
                 # GRPO+FILL ablation: nothing reaches SDPO, so wrong rollouts fall back to
                 # GRPO exactly as they do when no correct sibling exists.
@@ -993,6 +1051,10 @@ class RayPPOTrainer:
                 gated_off = (self_distillation_mask * (1.0 - below_gate)).sum().item()
                 sdpo_kgate_skipped_frac = gated_off / max(batch_size, 1)
                 self_distillation_mask = self_distillation_mask * below_gate
+
+        rescued = batch.batch.get("rescued_group_mask", None)
+        if rescued is not None:
+            self_distillation_mask = self_distillation_mask * (1.0 - rescued.to(device, torch.float32))
 
         uids = set(batch.non_tensor_batch["uid"])
         num_with_feedback_available = sum(1 for f in feedback_list if f is not None)
@@ -1312,6 +1374,7 @@ class RayPPOTrainer:
         self,
         batch: DataProto,
         reward_tensor: torch.Tensor,
+        reward_extra_infos_dict: Optional[dict[str, list]] = None,
     ) -> Optional[dict[str, float]]:
         """Rescue GRPO groups in which every rollout failed.
 
@@ -1340,6 +1403,7 @@ class RayPPOTrainer:
         n_tokens = int(_get("n_tokens_per_group", 3))
         n_rounds = max(1, int(_get("n_rounds", 1)))
         response_prefix = _get("response_prefix", "") or ""
+        train_rescued_with_grpo = bool(_get("train_rescued_with_grpo", False))
 
         uids = batch.non_tensor_batch["uid"]
         seq_scores = reward_tensor.sum(dim=-1).detach().cpu().numpy()
@@ -1361,6 +1425,11 @@ class RayPPOTrainer:
         # Mask marking the forced-token position for CE loss (one per rescued sample).
         fill_first_token_mask = torch.zeros_like(batch.batch["response_mask"])
         batch.batch["fill_first_token_mask"] = fill_first_token_mask
+        # The forced token is prefilled into the generation prompt, so its rollout
+        # log-probability is synthetic. It remains trainable, but its IS ratio must be 1.
+        rescue_forced_token_mask = torch.zeros_like(batch.batch["response_mask"])
+        if train_rescued_with_grpo:
+            batch.batch["rescue_forced_token_mask"] = rescue_forced_token_mask
 
         groups: dict[Any, list[int]] = defaultdict(list)
         for i, uid in enumerate(uids):
@@ -1382,7 +1451,12 @@ class RayPPOTrainer:
             "rescue/n_rescued_rollouts": 0.0,
             "rescue/n_revived_groups": 0.0,
             "rescue/revived_group_frac": 0.0,
+            "rescue/n_grpo_routed_groups": 0.0,
+            "rescue/n_grpo_routed_rollouts": 0.0,
+            "rescue/replacement_slot_mean": 0.0,
         }
+        max_group_size = max((len(idxs) for idxs in groups.values()), default=0)
+        metrics.update({f"rescue/replacement_slot_{i}_count": 0.0 for i in range(max_group_size)})
         if not dead_groups:
             return metrics
 
@@ -1447,8 +1521,12 @@ class RayPPOTrainer:
         still_dead = [idxs for idxs in dead_groups if idxs[n_keep:]]
         total_forced = 0
         total_correct = 0
-        winner_ranks: list = []
-        winner_rounds: list = []
+        winner_ranks: list[int] = []
+        winner_rounds: list[int] = []
+        replacement_slots: list[int] = []
+        grpo_routed_rollouts = 0
+        group_ordinals = {tuple(idxs): ordinal for ordinal, idxs in enumerate(dead_groups)}
+        replacement_seed = int(self.config.actor_rollout_ref.actor.get("data_loader_seed", 42) or 42)
         rounds_run = 0
 
         for r in range(n_rounds):
@@ -1500,15 +1578,24 @@ class RayPPOTrainer:
 
             # generate_sequences returns only generated tensors; re-attach the non-tensor
             # meta the reward fn needs and compute response_mask, as the main loop does.
-            for key in ("reward_model", "data_source", "extra_info", "uid"):
+            for key in ("reward_model", "data_source", "extra_info", "uid", "raw_prompt"):
                 if key in gen_batch.non_tensor_batch and key not in forced_output.non_tensor_batch:
                     forced_output.non_tensor_batch[key] = gen_batch.non_tensor_batch[key]
             if "response_mask" not in forced_output.batch.keys():
                 forced_output.batch["response_mask"] = compute_response_mask(forced_output)
+            if self.use_rm and "rm_scores" not in forced_output.batch.keys():
+                if not self.use_reward_loop:
+                    forced_rm_scores = self.rm_wg.compute_rm_score(forced_output)
+                else:
+                    assert self.reward_loop_manager is not None, "RewardLoopManager is None"
+                    forced_rm_scores = self.reward_loop_manager.compute_rm_score(forced_output)
+                forced_output = forced_output.union(forced_rm_scores)
 
-            forced_reward = self._compute_or_extract_reward(
+            forced_reward_result = self._compute_or_extract_reward(
                 forced_output, reward_fn=self.reward_fn, return_dict=True
-            )["reward_tensor"]
+            )
+            forced_reward = forced_reward_result["reward_tensor"]
+            forced_reward_extra = forced_reward_result.get("reward_extra_info", {})
             forced_scores = forced_reward.sum(dim=-1).detach().cpu().numpy()
             total_correct += int(sum(1 for s in range(len(slots)) if forced_scores[s] >= threshold))
 
@@ -1524,10 +1611,20 @@ class RayPPOTrainer:
                     next_dead.append(idxs)
                     continue
 
-                # Only the winner is written back. Losing forced rollouts would otherwise
-                # replace real on-policy samples with off-policy failures and pollute the
-                # batch-level score/length metrics.
-                dst = slots[winner_src]
+                # Only the winner is written back. Candidate priority and replacement
+                # destination are independent in GRPO mode: forcing decides what worked,
+                # while a seeded uniform draw decides which failed row it replaces.
+                winner_rank = srcs.index(winner_src)
+                if train_rescued_with_grpo:
+                    dst = select_rescue_replacement(
+                        idxs,
+                        seed=replacement_seed,
+                        step=self.global_steps,
+                        group_ordinal=group_ordinals[tuple(idxs)],
+                    )
+                else:
+                    dst = slots[winner_src]
+                replacement_slot = idxs.index(dst)
                 new_response = _fit(forced_output.batch["responses"][winner_src], self.tokenizer.pad_token_id)
                 new_resp_mask = _fit(forced_output.batch["response_mask"][winner_src], 0)
 
@@ -1549,17 +1646,27 @@ class RayPPOTrainer:
                 # The reward must follow the replaced rollout, otherwise the group keeps
                 # its zero advantage and the rescue has no effect.
                 reward_tensor[dst] = forced_reward[winner_src, :response_length].to(reward_tensor.dtype)
+                if reward_extra_infos_dict is not None:
+                    for key in reward_extra_infos_dict.keys() & forced_reward_extra.keys():
+                        reward_extra_infos_dict[key][dst] = forced_reward_extra[key][winner_src]
 
-                fill_correct_mask[dst] = 1.0
-                if prefix_len < response_length:
-                    fill_first_token_mask[dst, prefix_len] = 1.0
-                # Claim the whole group: it is now "mixed" and would otherwise be
-                # picked up by SDPO as well.
-                for i in idxs:
-                    rescued_group_mask[i] = 1.0
+                mark_rescued_group_masks(
+                    idxs=idxs,
+                    dst=dst,
+                    prefix_len=prefix_len,
+                    train_rescued_with_grpo=train_rescued_with_grpo,
+                    fill_group_mask=fill_group_mask,
+                    fill_correct_mask=fill_correct_mask,
+                    fill_first_token_mask=fill_first_token_mask,
+                    rescued_group_mask=rescued_group_mask,
+                    rescue_forced_token_mask=rescue_forced_token_mask,
+                )
+                if train_rescued_with_grpo:
+                    replacement_slots.append(replacement_slot)
+                    grpo_routed_rollouts += len(idxs)
 
                 round_winners += 1
-                winner_ranks.append(idxs.index(dst) - n_keep)
+                winner_ranks.append(winner_rank)
                 winner_rounds.append(r)
                 rescue_records.append(
                     _rescue_record(dst, rescued=True, round_idx=r, token_id=forced_tokens[winner_src], response=new_response)
@@ -1581,15 +1688,21 @@ class RayPPOTrainer:
                         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             except Exception as e:
                 print(f"[RESCUE] failed to dump rescued prompts: {e}", flush=True)
+        for slot in replacement_slots:
+            metrics[f"rescue/replacement_slot_{slot}_count"] += 1.0
         metrics.update({
             "rescue/n_forced_rollouts": float(total_forced),
             "rescue/n_rescued_rollouts": float(total_correct),
             "rescue/rescued_rollout_frac": total_correct / max(total_forced, 1),
             "rescue/n_revived_groups": float(n_winners),
             "rescue/revived_group_frac": n_winners / max(len(dead_groups), 1),
-            "rescue/n_fill_winners": float(n_winners),
-            # Mean slot rank of the winners. Near 0 means the natural openings are
-            # solving the rescued prompts; higher means the exotic ones are.
+            "rescue/n_fill_winners": 0.0 if train_rescued_with_grpo else float(n_winners),
+            "rescue/n_grpo_routed_groups": float(len(replacement_slots)),
+            "rescue/n_grpo_routed_rollouts": float(grpo_routed_rollouts),
+            "rescue/replacement_slot_mean": (
+                sum(replacement_slots) / len(replacement_slots) if replacement_slots else 0.0
+            ),
+            # Mean candidate slot rank, independent of the random replacement destination.
             "rescue/winner_slot_rank_mean": (sum(winner_ranks) / len(winner_ranks)) if winner_ranks else 0.0,
             "rescue/n_rounds_run": float(rounds_run),
             # Which round the winners came from. 0 means the first, most natural window
@@ -2573,6 +2686,8 @@ class RayPPOTrainer:
                             continue
                         images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
                     batch.meta_info["images_seqlens"] = images_seqlens_all
+                    future_reward = None
+                    reward_extra_infos_dict = {}
                     with marked_timer("reward", timing_raw, color="yellow"):
                         # compute reward model score
                         if self.use_rm and "rm_scores" not in batch.batch.keys():
@@ -2593,10 +2708,60 @@ class RayPPOTrainer:
                                 batch, reward_fn=self.reward_fn, return_dict=False
                             )
 
-                    # Rescue GRPO groups where every rollout failed (zero advantage)
-                    rescue_metrics = self._maybe_rescue_all_fail_groups(batch, reward_tensor)
-                    if rescue_metrics is not None:
-                        metrics.update(rescue_metrics)
+                    rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+                    bypass_recomputing_logprobs = bool(
+                        rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+                    )
+                    token_roll_cfg = self.config.actor_rollout_ref.actor.get("token_roll", None)
+                    rescue_enabled = bool(token_roll_cfg and token_roll_cfg.get("enable", False))
+                    rescue_grpo_enabled = bool(
+                        rescue_enabled and token_roll_cfg.get("train_rescued_with_grpo", False)
+                    )
+                    validate_rescue_rollout_correction_mode(
+                        bypass_mode=bypass_recomputing_logprobs,
+                        rescue_grpo_enabled=rescue_grpo_enabled,
+                    )
+
+                    rescue_metrics = None
+                    if rescue_enabled:
+                        if future_reward is not None:
+                            reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
+                            future_reward = None
+                        rescue_metrics = self._maybe_rescue_all_fail_groups(
+                            batch,
+                            reward_tensor,
+                            reward_extra_infos_dict,
+                        )
+                        if rescue_metrics is not None:
+                            metrics.update(rescue_metrics)
+
+                    if rescue_metrics and rescue_metrics["rescue/n_revived_groups"] > 0:
+                        batch.batch["token_level_scores"] = reward_tensor
+                        if reward_extra_infos_dict:
+                            batch.non_tensor_batch.update(
+                                {k: np.array(v) for k, v in reward_extra_infos_dict.items()}
+                            )
+                        if self.config.trainer.balance_batch:
+                            self._balance_batch(
+                                batch,
+                                metrics=metrics,
+                                logging_prefix="post_rescue_global_seqlen",
+                            )
+                        reward_tensor = batch.batch["token_level_scores"]
+                        if reward_extra_infos_dict:
+                            reward_extra_infos_dict = {
+                                k: batch.non_tensor_batch[k].tolist()
+                                for k in reward_extra_infos_dict
+                            }
+                        batch.meta_info["global_token_num"] = torch.sum(
+                            batch.batch["attention_mask"], dim=-1
+                        ).tolist()
+                        images_seqlens_all = []
+                        for multi_modal_input in batch.non_tensor_batch["multi_modal_inputs"]:
+                            if "image_grid_thw" not in multi_modal_input.keys():
+                                continue
+                            images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
+                        batch.meta_info["images_seqlens"] = images_seqlens_all
 
                     # === DAPO Dynamic Sampling ===
                     # Placed after the FILL rescue on purpose: rescue can turn an all-fail
@@ -2680,8 +2845,6 @@ class RayPPOTrainer:
                     # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
                     # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
-                    rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-                    bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
                         from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
@@ -2709,6 +2872,8 @@ class RayPPOTrainer:
                             metrics.update(old_log_prob_metrics)
                             old_log_prob.batch.pop("entropys")
                             batch = batch.union(old_log_prob)
+                            neutralized_count = neutralize_rescue_forced_log_probs(batch)
+                            metrics["rescue/n_forced_logprobs_neutralized"] = float(neutralized_count)
                             if "rollout_log_probs" in batch.batch.keys():
                                 # TODO: we may want to add diff of probs too.
                                 from verl.utils.debug.metrics import calculate_debug_metrics
@@ -2732,7 +2897,7 @@ class RayPPOTrainer:
                     with marked_timer("adv", timing_raw, color="brown"):
                         # we combine with rule-based rm
                         reward_extra_infos_dict: dict[str, list]
-                        if self.config.reward_model.launch_reward_fn_async:
+                        if future_reward is not None:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                         batch.batch["token_level_scores"] = reward_tensor
 

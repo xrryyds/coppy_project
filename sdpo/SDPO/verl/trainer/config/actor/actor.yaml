@@ -189,6 +189,8 @@ token_roll:
   # only groups still all-fail continue. 1 = single pass.
   n_rounds: 1
   response_prefix: ""
+  # Route revived 1-correct/7-wrong groups through ordinary GRPO instead of FILL CE.
+  train_rescued_with_grpo: False
   rescue_loss_weight: 0.0
   fill_ce_beta: 0.0
   # Clip epsilon for the FILL branch ratio loss

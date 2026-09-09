@@ -172,6 +172,7 @@ class TokenRollConfig(BaseConfig):
     # that are still all-fail enter the next round. 1 = single pass.
     n_rounds: int = 1
     response_prefix: str = ""
+    train_rescued_with_grpo: bool = False
     rescue_loss_weight: float = 0.0
     fill_ce_beta: float = 0.0
     fill_ce_clip: float = 0.28
